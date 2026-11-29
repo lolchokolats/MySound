@@ -2,11 +2,12 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, soundcloud-ui]
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,9 +18,24 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+      # Постоянный ключ подписи из секретов: обновления ставятся поверх старой версии.
+      # Без секретов (например, в форке) release подписывается debug-ключом.
+      - name: Restore signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.MYSOUND_KEYSTORE_B64 }}
+        if: env.KEYSTORE_B64 != ''
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/mysound.jks"
+          echo "MYSOUND_KEYSTORE=$RUNNER_TEMP/mysound.jks" >> "$GITHUB_ENV"
+      - name: Build release APK (R8, not debuggable)
+        env:
+          MYSOUND_KEYSTORE_PASSWORD: ${{ secrets.MYSOUND_KEYSTORE_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk "out/MySound-${GITHUB_SHA::7}.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: MySound-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: MySound
+          path: out/*.apk
