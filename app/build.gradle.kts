@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -15,8 +17,32 @@ android {
         applicationId = "com.vlad.mysound"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
+    }
+
+    // Постоянный ключ подписи: локально из keystore.properties (не в git), в CI — из секретов.
+    val ks = Properties().apply {
+        rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+    }
+    val ksFile = (ks.getProperty("storeFile") ?: System.getenv("MYSOUND_KEYSTORE"))?.let { file(it) }
+    val ksPass = ks.getProperty("password") ?: System.getenv("MYSOUND_KEYSTORE_PASSWORD")
+    val hasKey = ksFile?.exists() == true && !ksPass.isNullOrEmpty()
+    signingConfigs {
+        if (hasKey) create("release") {
+            storeFile = ksFile
+            storePassword = ksPass
+            keyAlias = ks.getProperty("alias") ?: System.getenv("MYSOUND_KEY_ALIAS") ?: "mysound"
+            keyPassword = ksPass
+        }
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = if (hasKey) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+        }
     }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
@@ -44,4 +70,5 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.4.1")
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 }
