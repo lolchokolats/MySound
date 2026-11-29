@@ -92,15 +92,37 @@ fun SectionTitle(text: String, modifier: Modifier = Modifier) {
         fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MaterialTheme.colorScheme.onBackground)
 }
 
+/** Кружок-аватар: фото аккаунта или буква. */
 @Composable
-fun TopBar(onAvatar: () -> Unit, onSearch: () -> Unit, onSettings: () -> Unit) {
+fun Avatar(url: String?, letter: String, size: Int, ring: Color? = null) {
+    Box(
+        Modifier.size(size.dp).clip(CircleShape)
+            .then(if (ring != null) Modifier.border(2.dp, ring, CircleShape) else Modifier)
+            .background(Brush.linearGradient(listOf(ScOrange, Color(0xFFFF2A6D)))),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(letter.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Bold)
+        if (url != null) AsyncImage(url, null, Modifier.fillMaxSize().clip(CircleShape), contentScale = ContentScale.Crop)
+    }
+}
+
+@Composable
+fun TopBar(yt: YtAccount?, sc: ScAccount?, onAvatar: () -> Unit, onSearch: () -> Unit, onSettings: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier.size(32.dp).clip(CircleShape)
-                .background(Brush.linearGradient(listOf(ScOrange, Color(0xFFFF2A6D))))
-                .clickable(onClick = onAvatar),
-            contentAlignment = Alignment.Center
-        ) { Text("M", color = Color.White, fontWeight = FontWeight.Bold) }
+        Row(Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onAvatar), verticalAlignment = Alignment.CenterVertically) {
+            when {
+                yt != null && sc != null -> Box(Modifier.width(52.dp)) {
+                    Avatar(sc.avatar, sc.name, 32, ScBg)
+                    Box(Modifier.padding(start = 20.dp)) { Avatar(yt.avatar, yt.name, 32, ScBg) }
+                }
+                yt != null -> Avatar(yt.avatar, yt.name, 32)
+                sc != null -> Avatar(sc.avatar, sc.name, 32)
+                else -> Avatar(null, "M", 32)
+            }
+            val name = yt?.name ?: sc?.name
+            if (name != null) Text(name, Modifier.padding(start = 8.dp, end = 4.dp), color = Color.White,
+                fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         Spacer(Modifier.weight(1f))
         IconButton(onClick = onSearch) { Icon(IcSearch, "Поиск") }
         IconButton(onClick = onSettings) { Icon(IcTune, "Настройки") }
@@ -180,6 +202,19 @@ fun BigCard(t: Track, onClick: () -> Unit) {
 }
 
 @Composable
+fun PlaylistCard(p: YtPlaylist, onClick: () -> Unit) {
+    Column(Modifier.width(150.dp).clickable(onClick = onClick)) {
+        Box {
+            Cover(p.cover, Modifier.size(150.dp))
+            SourceBadge(Source.YT, Modifier.padding(6.dp))
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(p.title, fontSize = 13.sp, color = MaterialTheme.colorScheme.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(p.subtitle, fontSize = 12.sp, color = ScGrey, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
 fun Carousel(list: List<Track>, loading: Boolean, onPlay: (Int) -> Unit) {
     if (list.isEmpty()) {
         Box(Modifier.fillMaxWidth().height(60.dp), contentAlignment = Alignment.Center) {
@@ -255,7 +290,7 @@ fun TrackRow(t: Track, active: Boolean, liked: Boolean, onPlay: () -> Unit, onLi
 /** Плавающий скруглённый мини-плеер над нижней навигацией. */
 @Composable
 fun MiniPlayer(
-    t: Track, playing: Boolean, loading: Boolean, progress: Float, liked: Boolean,
+    t: Track, playing: Boolean, loading: Boolean, progress: () -> Float, liked: Boolean,
     onToggle: () -> Unit, onLike: () -> Unit, onDownload: () -> Unit, onOpen: () -> Unit,
     onDrag: (Float) -> Unit, onDragEnd: () -> Unit
 ) {
@@ -286,8 +321,10 @@ fun MiniPlayer(
                 else Icon(if (playing) IcPause else IcPlay, "Играть/пауза", tint = Color.Black)
             }
         }
-        Box(Modifier.fillMaxWidth().height(2.dp).background(Color(0x33FFFFFF))) {
-            Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(Color.White))
+        // полоска прогресса рисуется без перекомпоновки всего плеера
+        androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().height(2.dp)) {
+            drawRect(Color(0x33FFFFFF))
+            drawRect(Color.White, size = size.copy(width = size.width * progress().coerceIn(0f, 1f)))
         }
     }
 }
@@ -312,14 +349,10 @@ fun BottomNav(tab: Tab, onTab: (Tab) -> Unit) {
 
 @Composable
 fun FullPlayer(
-    t: Track, playing: Boolean, loading: Boolean, pos: Long, dur: Long, liked: Boolean,
+    t: Track, playing: Boolean, loading: Boolean, posOf: () -> Long, durOf: () -> Long, liked: Boolean,
     onClose: () -> Unit, onToggle: () -> Unit, onPrev: () -> Unit, onNext: () -> Unit,
     onSeek: (Long) -> Unit, onDownload: () -> Unit, onLike: () -> Unit
 ) {
-    var drag by remember { mutableStateOf<Float?>(null) }
-    val max = dur.coerceAtLeast(1L).toFloat()
-    val shown = (drag ?: pos.toFloat()).coerceIn(0f, max)
-
     Box(Modifier.fillMaxSize().background(ScBg)) {
         if (t.cover != null) AsyncImage(t.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = 0.25f)
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0x66000000), ScBg))))
@@ -339,17 +372,7 @@ fun FullPlayer(
                 overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
             Text(t.artist, color = ScGrey)
             Spacer(Modifier.weight(1f))
-            Slider(
-                value = shown, onValueChange = { drag = it },
-                onValueChangeFinished = { drag?.let { onSeek(it.toLong()) }; drag = null },
-                valueRange = 0f..max,
-                colors = SliderDefaults.colors(thumbColor = ScOrange, activeTrackColor = ScOrange, inactiveTrackColor = ScCard2)
-            )
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-                Text(fmt(shown.toLong()), fontSize = 12.sp, color = ScGrey)
-                Spacer(Modifier.weight(1f))
-                Text(fmt(dur), fontSize = 12.sp, color = ScGrey)
-            }
+            SeekBar(posOf, durOf, onSeek)
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onLike) { Icon(if (liked) IcHeart else IcHeartO, "Лайк", tint = if (liked) ScOrange else Color.White) }
@@ -362,6 +385,27 @@ fun FullPlayer(
                 IconButton(onClick = onNext, modifier = Modifier.size(56.dp)) { Icon(IcNext, "Дальше", Modifier.size(32.dp), tint = Color.White) }
                 IconButton(onClick = onDownload) { Icon(IcDownload, "Скачать", tint = Color.White) }
             }
+        }
+    }
+}
+
+/** Ползунок перемотки — отдельный блок, чтобы каждые 0.4 с перерисовывался только он. */
+@Composable
+fun SeekBar(posOf: () -> Long, durOf: () -> Long, onSeek: (Long) -> Unit) {
+    var drag by remember { mutableStateOf<Float?>(null) }
+    val max = durOf().coerceAtLeast(1L).toFloat()
+    val shown = (drag ?: posOf().toFloat()).coerceIn(0f, max)
+    Column {
+        Slider(
+            value = shown, onValueChange = { drag = it },
+            onValueChangeFinished = { drag?.let { onSeek(it.toLong()) }; drag = null },
+            valueRange = 0f..max,
+            colors = SliderDefaults.colors(thumbColor = ScOrange, activeTrackColor = ScOrange, inactiveTrackColor = ScCard2)
+        )
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+            Text(fmt(shown.toLong()), fontSize = 12.sp, color = ScGrey)
+            Spacer(Modifier.weight(1f))
+            Text(fmt(durOf()), fontSize = 12.sp, color = ScGrey)
         }
     }
 }

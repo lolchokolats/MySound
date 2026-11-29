@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -63,8 +65,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val prefs = getSharedPreferences("s", 0)
-        NewPipe.init(OkDownloader(applicationContext) { prefs.getString("proxy", "") ?: "" })
         setContent { App() }
     }
 }
@@ -115,6 +115,13 @@ suspend fun saveToFolder(ctx: Context, tree: Uri, name: String, stream: AudioStr
 val themeNames = listOf("Тёмная", "AMOLED")
 val genres = listOf("Electronic", "All genres", "Alternative rock", "Drum & bass", "Hip-hop", "Lo-fi", "Phonk", "Rock")
 
+/** Склейка без дублей (ключи в списках должны быть уникальны). */
+fun merge(vararg ls: List<Track>): List<Track> {
+    val seen = HashSet<String>(); val out = ArrayList<Track>()
+    ls.forEach { l -> l.forEach { if (seen.add(it.url)) out += it } }
+    return out
+}
+
 @Composable
 fun App() {
     val ctx = LocalContext.current
@@ -128,37 +135,50 @@ fun App() {
     var folder by remember { mutableStateOf(prefs.getString("folder", null)) }
     var tab by remember { mutableStateOf(Tab.Home) }
 
+    // аккаунты (независимые)
+    var yt by remember { mutableStateOf(Accounts.yt()) }
+    var sc by remember { mutableStateOf(Accounts.sc()) }
+    var accVer by remember { mutableIntStateOf(0) } // меняется при входе/выходе -> перезагрузка персональных разделов
+
     var likes by remember { mutableStateOf(lib.likes()) }
     var history by remember { mutableStateOf(lib.history()) }
     val likedUrls = remember(likes) { likes.map { it.url }.toSet() }
 
     // треки с ограничениями: прячем отовсюду
     val bad = remember { mutableStateMapOf<String, Boolean>() }
-    fun vis(l: List<Track>) = l.filter { bad[it.url] != true }
+    fun vis(l: List<Track>) = if (bad.isEmpty()) l else l.filter { bad[it.url] != true }
 
-    // разделы главной и ленты (ключ -> треки), чтобы не грузить заново при смене вкладок
+    // разделы (ключ -> треки), чтобы не грузить заново при смене вкладок
     val sections = remember { mutableStateMapOf<String, List<Track>>() }
     val loadingKeys = remember { mutableStateMapOf<String, Boolean>() }
-    fun load(key: String, force: Boolean = false, verifyLimit: Int = 12, block: suspend () -> List<Track>) {
+    var ytShelves by remember { mutableStateOf<List<YtShelf>>(emptyList()) }
+
+    /** Загрузка раздела: при сетевой ошибке тихо повторяем, ошибок на экран не выводим. */
+    fun load(key: String, force: Boolean = false, verify: Boolean = true, block: suspend () -> List<Track>) {
         if (!force && (sections.containsKey(key) || loadingKeys[key] == true)) return
         loadingKeys[key] = true
         scope.launch {
-            try {
-                val l = block()
-                sections[key] = l
-                sections[key] = Validator.verify(l, verifyLimit) // в фоне выкидываем недоступное
-            } catch (e: Exception) {
-                if (!sections.containsKey(key)) sections[key] = emptyList()
+            var ok = false
+            for (attempt in 0 until 3) {
+                try {
+                    val l = block()
+                    if (l.isEmpty() && attempt < 2) { delay(1500L * (attempt + 1)); continue }
+                    sections[key] = l; ok = true
+                    break
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e
+                } catch (e: Exception) { delay(1500L * (attempt + 1)) }
             }
+            if (!ok && !sections.containsKey(key)) sections[key] = emptyList()
             loadingKeys[key] = false
+            if (ok && verify) sections[key]?.let { l -> launch { sections[key] = Validator.verify(l) } }
         }
     }
 
     var query by remember { mutableStateOf("") }
     var results by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var searched by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
     var showSettings by remember { mutableStateOf(false) }
     var libTab by remember { mutableIntStateOf(0) }
     var genre by remember { mutableIntStateOf(0) }
@@ -168,8 +188,9 @@ fun App() {
     var index by remember { mutableIntStateOf(-1) }
     var loadingTrack by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
-    var pos by remember { mutableLongStateOf(0L) }
-    var dur by remember { mutableLongStateOf(0L) }
+    // позиция/длительность читаются только в лямбдах плеера -> экран не перекомпоновывается каждые 0.4 с
+    val pos = remember { mutableLongStateOf(0L) }
+    val dur = remember { mutableLongStateOf(0L) }
     val current = queue.getOrNull(index)
     var playJob by remember { mutableStateOf<Job?>(null) }
     var retried by remember { mutableStateOf<String?>(null) }
@@ -194,6 +215,15 @@ fun App() {
         }
     }
 
+    // вход в аккаунты
+    val login = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        yt = Accounts.yt(); sc = Accounts.sc(); accVer++
+    }
+    fun openLogin(service: String) {
+        showSettings = false
+        login.launch(Intent(ctx, LoginActivity::class.java).putExtra(LoginActivity.EXTRA, service))
+    }
+
     // плеер (пересоздаётся при смене прокси)
     val player = remember(proxy) {
         val factory = OkHttpDataSource.Factory(Net.client(ctx, proxy)).setUserAgent(UA)
@@ -202,13 +232,14 @@ fun App() {
 
     /**
      * Играет трек i. Если трек с ограничениями (права, регион, возраст, Go+, превью…),
-     * молча убирает его из очереди и берёт следующий.
+     * молча убирает его из очереди и берёт следующий. Сетевые сбои повторяются.
      */
     fun playAt(i: Int) {
         playJob?.cancel()
         playJob = scope.launch {
             var k = i
             loadingTrack = true
+            var fails = 0
             while (k in queue.indices) {
                 val t = queue[k]
                 index = k
@@ -217,15 +248,18 @@ fun App() {
                     player.setMediaItem(MediaItem.fromUri(url))
                     player.prepare(); player.play()
                     history = lib.addHistory(t)
-                    // заранее проверяем следующие пару треков
-                    queue.drop(k + 1).take(2).forEach { n -> launch { runCatching { Validator.info(n) } } }
+                    // заранее проверяем следующие пару треков (в фоне, низкий приоритет)
+                    queue.drop(k + 1).take(2).forEach { n -> launch { Validator.prefetch(n) } }
                     break
                 } catch (e: RestrictedException) {
                     queue = queue.filterNot { it.url == t.url } // k теперь указывает на следующий
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    error = e.message ?: e.toString(); break
+                    // сеть: ещё пара попыток, потом пропускаем трек
+                    if (++fails < 3) { delay(1000L * fails); continue }
+                    fails = 0; k++
+                    if (k !in queue.indices) launch { snack.showSnackbar("Не получается загрузить трек — проверь сеть") }
                 }
             }
             if (k !in queue.indices) { index = queue.lastIndex.coerceAtLeast(-1); player.stop() }
@@ -234,8 +268,8 @@ fun App() {
     }
     fun playList(l: List<Track>, i: Int) {
         val v = vis(l)
-        val start = v.indexOfFirst { it.url == l.getOrNull(i)?.url }.coerceAtLeast(0)
         if (v.isEmpty()) return
+        val start = v.indexOfFirst { it.url == l.getOrNull(i)?.url }.coerceAtLeast(0)
         queue = v; playAt(start)
     }
     fun next() { if (index + 1 < queue.size) playAt(index + 1) }
@@ -256,11 +290,12 @@ fun App() {
                 val t = queue.getOrNull(index) ?: return
                 val net = e.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                     e.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
-                if (net) { error = "Нет сети"; return }
-                if (e.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && retried != t.url) {
-                    // ссылка могла протухнуть — пробуем один раз заново
-                    retried = t.url; Validator.forget(t.url); playAt(index); return
+                if ((net || e.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) && retried != t.url) {
+                    // обрыв сети или протухшая ссылка — тихо пробуем ещё раз
+                    retried = t.url; Validator.forget(t.url)
+                    scope.launch { delay(800); playAt(index) }; return
                 }
+                if (net) { scope.launch { snack.showSnackbar("Нет сети") }; return }
                 // не играет (права/DRM/регион/битый поток) — молча пропускаем
                 Validator.markBad(t.url)
                 queue = queue.filterNot { it.url == t.url }
@@ -272,9 +307,9 @@ fun App() {
     }
     LaunchedEffect(player) {
         while (true) {
-            pos = player.currentPosition
-            dur = player.duration.takeIf { it > 0 } ?: 0L
-            delay(400)
+            pos.longValue = player.currentPosition
+            dur.longValue = player.duration.takeIf { it > 0 } ?: 0L
+            delay(if (playing) 500 else 1500)
         }
     }
 
@@ -282,13 +317,11 @@ fun App() {
         if (query.isBlank()) return
         val q = query
         scope.launch {
-            searching = true; error = null
-            try {
-                results = Repo.search(q)
-                searching = false
-                results = Validator.verify(results, 20)
-            } catch (e: Exception) { error = e.message ?: e.toString() }
+            searching = true; searched = true
+            results = runCatching { Repo.search(q) }.getOrDefault(emptyList())
+            if (results.isEmpty()) results = runCatching { delay(1200); Repo.search(q) }.getOrDefault(emptyList())
             searching = false
+            if (results.isNotEmpty()) results = Validator.verify(results)
         }
     }
 
@@ -303,7 +336,7 @@ fun App() {
             } catch (e: RestrictedException) {
                 snack.showSnackbar("Трек недоступен")
             } catch (e: Exception) {
-                error = e.message ?: e.toString()
+                snack.showSnackbar("Не удалось — проверь сеть")
             }
             busy = false
         }
@@ -332,28 +365,55 @@ fun App() {
 
     // тема и шрифт: тёмная как в SoundCloud (#121212) с оранжевым акцентом
     val bg = if (theme == 1) Color.Black else ScBg
-    val scheme = darkColorScheme(
-        primary = ScOrange, onPrimary = Color.White, background = bg, surface = bg,
-        surfaceVariant = ScCard2, onSurfaceVariant = ScGrey, onBackground = Color.White, onSurface = Color.White
-    )
-    val t0 = Typography()
-    val typo = if (family == null) t0 else t0.copy(
-        bodyLarge = t0.bodyLarge.copy(fontFamily = family),
-        bodyMedium = t0.bodyMedium.copy(fontFamily = family),
-        bodySmall = t0.bodySmall.copy(fontFamily = family),
-        titleLarge = t0.titleLarge.copy(fontFamily = family),
-        titleMedium = t0.titleMedium.copy(fontFamily = family),
-        titleSmall = t0.titleSmall.copy(fontFamily = family),
-        labelLarge = t0.labelLarge.copy(fontFamily = family),
-        labelMedium = t0.labelMedium.copy(fontFamily = family),
-    )
+    val scheme = remember(bg) {
+        darkColorScheme(
+            primary = ScOrange, onPrimary = Color.White, background = bg, surface = bg,
+            surfaceVariant = ScCard2, onSurfaceVariant = ScGrey, onBackground = Color.White, onSurface = Color.White
+        )
+    }
+    val typo = remember(family) {
+        val t0 = Typography()
+        if (family == null) t0 else t0.copy(
+            bodyLarge = t0.bodyLarge.copy(fontFamily = family),
+            bodyMedium = t0.bodyMedium.copy(fontFamily = family),
+            bodySmall = t0.bodySmall.copy(fontFamily = family),
+            titleLarge = t0.titleLarge.copy(fontFamily = family),
+            titleMedium = t0.titleMedium.copy(fontFamily = family),
+            titleSmall = t0.titleSmall.copy(fontFamily = family),
+            labelLarge = t0.labelLarge.copy(fontFamily = family),
+            labelMedium = t0.labelMedium.copy(fontFamily = family),
+        )
+    }
 
-    // данные для главной: от чего отталкиваться в рекомендациях
-    val seeds = remember(likes, history) {
-        (likes + history).map { it.artist }.filter { it.isNotBlank() }.distinct().take(5)
+    // лайки: свои + из аккаунтов
+    val accLikes = merge(sections["sc:likes"] ?: emptyList(), sections["yt:likes"] ?: emptyList())
+    val allLikes = remember(likes, accLikes) { merge(likes, interleave(sections["sc:likes"] ?: emptyList(), sections["yt:likes"] ?: emptyList())) }
+
+    // от чего отталкиваться в рекомендациях
+    val seeds = remember(likes, history, accLikes) {
+        (likes + history + accLikes).map { it.artist.substringBefore(",").trim() }.filter { it.isNotBlank() }.distinct().take(5)
     }
     // раздел «миксы»: по любимым артистам, а если их нет — по жанрам
     val mixSeeds = seeds.ifEmpty { listOf("Toby Fox", "Lo-fi", "Phonk", "Synthwave") }
+
+    // персональные данные из аккаунтов
+    LaunchedEffect(accVer, yt, sc) {
+        val s = sc; val y = yt
+        if (s != null) {
+            load("sc:stream", force = true) { ScApi.stream(s) }
+            load("sc:likes", force = true, verify = false) { ScApi.likes(s) }
+        } else { sections.remove("sc:stream"); sections.remove("sc:likes") }
+        if (y != null) load("yt:likes", force = true) { YtMusic.likes(y.cookie) }
+        else sections.remove("yt:likes")
+        // полки главной YT Music: с аккаунтом — персональные, без него — общие
+        launch {
+            for (attempt in 0 until 3) {
+                val r = runCatching { YtMusic.home(y?.cookie) }.getOrNull()
+                if (!r.isNullOrEmpty()) { ytShelves = r.take(6); break }
+                delay(2000L * (attempt + 1))
+            }
+        }
+    }
 
     LaunchedEffect(tab, seeds) {
         when (tab) {
@@ -368,6 +428,7 @@ fun App() {
     }
 
     val sheet = remember { Animatable(0f) } // 0 = свёрнут, 1 = плеер на весь экран
+    val sheetVisible by remember { derivedStateOf { sheet.value > 0.001f } }
 
     MaterialTheme(colorScheme = scheme, typography = typo) {
         BoxWithConstraints(Modifier.fillMaxSize().background(bg)) {
@@ -388,7 +449,7 @@ fun App() {
                         current?.let {
                             MiniPlayer(
                                 t = it, playing = playing, loading = loadingTrack,
-                                progress = if (dur > 0) (pos.toFloat() / dur).coerceIn(0f, 1f) else 0f,
+                                progress = { val d = dur.longValue; if (d > 0) pos.longValue.toFloat() / d else 0f },
                                 liked = it.url in likedUrls,
                                 onToggle = { toggle() }, onLike = { like(it) }, onDownload = { onDownloadClick(it) },
                                 onOpen = { scope.launch { sheet.animateTo(1f) } },
@@ -401,51 +462,78 @@ fun App() {
             ) { pad ->
                 Column(Modifier.fillMaxSize().padding(pad).statusBarsPadding()) {
                     if (loadingTrack || busy || searching) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = ScOrange)
-                    error?.let {
-                        Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
-                            modifier = Modifier.fillMaxWidth().clickable { error = null }.padding(horizontal = 16.dp, vertical = 4.dp))
-                    }
                     when (tab) {
                         Tab.Home -> LazyColumn(Modifier.fillMaxSize()) {
-                            item { TopBar(onAvatar = { showSettings = true }, onSearch = { tab = Tab.Search }, onSettings = { showSettings = true }) }
-                            item {
-                                LikesBanner(likes.size, likes.take(1).map { it.cover },
+                            item(key = "top") { TopBar(yt, sc, onAvatar = { showSettings = true }, onSearch = { tab = Tab.Search }, onSettings = { showSettings = true }) }
+                            item(key = "likes") {
+                                LikesBanner(allLikes.size, allLikes.take(1).map { it.cover },
                                     onOpen = { libTab = 0; tab = Tab.Library },
-                                    onShuffle = { playList(likes.shuffled(), 0) })
+                                    onShuffle = { playList(allLikes.shuffled(), 0) })
                                 Spacer(Modifier.height(12.dp))
                             }
-                            item {
+                            item(key = "quick") {
                                 val quick = vis(history).take(6).ifEmpty { vis(sections["feed"] ?: emptyList()).take(6) }
                                 QuickGrid(quick) { i -> playList(quick, i) }
                             }
+                            if (sc != null) item(key = "sc:stream") {
+                                SectionTitle("Твоя лента SoundCloud")
+                                val l = vis(sections["sc:stream"] ?: emptyList())
+                                Carousel(l, loadingKeys["sc:stream"] == true) { i -> playList(l, i) }
+                            }
                             seeds.firstOrNull()?.let { s ->
-                                item {
+                                item(key = "more") {
                                     SectionTitle("Ещё из того, что тебе нравится")
                                     val l = vis(sections["more:$s"] ?: emptyList())
                                     Carousel(l, loadingKeys["more:$s"] == true) { i -> playList(l, i) }
                                 }
                             }
-                            item {
+                            item(key = "mixes") {
                                 SectionTitle("Миксы для тебя")
                                 androidx.compose.foundation.lazy.LazyRow(
                                     contentPadding = PaddingValues(horizontal = 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    items(mixSeeds.size) { i ->
+                                    items(mixSeeds.size, key = { mixSeeds[it] }) { i ->
                                         val s = mixSeeds[i]
-                                        val cover = (likes + history).firstOrNull { it.artist == s }?.cover
+                                        val cover = remember(s, likes, history) { (likes + history + accLikes).firstOrNull { it.artist.startsWith(s) }?.cover }
                                         MixCard(i + 1, s, cover) {
                                             scope.launch {
                                                 busy = true
-                                                runCatching { Repo.search(s) }.onSuccess { playList(it.shuffled(), 0) }
-                                                    .onFailure { error = it.message }
+                                                var l = emptyList<Track>()
+                                                for (a in 0 until 2) { l = runCatching { Repo.search(s) }.getOrDefault(emptyList()); if (l.isNotEmpty()) break; delay(1000) }
+                                                if (l.isNotEmpty()) playList(l.shuffled(), 0)
+                                                else snack.showSnackbar("Не получилось собрать микс — проверь сеть")
                                                 busy = false
                                             }
                                         }
                                     }
                                 }
                             }
-                            item {
+                            ytShelves.forEachIndexed { n, shelf ->
+                                item(key = "yt:$n:${shelf.title}") {
+                                    SectionTitle(shelf.title)
+                                    if (shelf.tracks.size >= 3) {
+                                        val l = vis(shelf.tracks)
+                                        Carousel(l, false) { i -> playList(l, i) }
+                                    } else androidx.compose.foundation.lazy.LazyRow(
+                                        contentPadding = PaddingValues(horizontal = 16.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        items(shelf.playlists.size, key = { shelf.playlists[it].id }) { i ->
+                                            val pl = shelf.playlists[i]
+                                            PlaylistCard(pl) {
+                                                scope.launch {
+                                                    busy = true
+                                                    val l = runCatching { YtMusic.playlist(pl.id, yt?.cookie) }.getOrDefault(emptyList())
+                                                    if (l.isNotEmpty()) playList(l, 0) else snack.showSnackbar("Плейлист пуст или недоступен")
+                                                    busy = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            item(key = "genres") {
                                 SectionTitle("Тренды по жанрам")
                                 GenreChips(genres, genre) { i ->
                                     genre = i
@@ -456,7 +544,7 @@ fun App() {
                                 val l = vis(sections[key] ?: emptyList())
                                 Carousel(l, loadingKeys[key] == true) { i -> playList(l, i) }
                             }
-                            item {
+                            item(key = "feed") {
                                 SectionTitle("Новое и популярное")
                                 val l = vis(sections["feed"] ?: emptyList())
                                 Carousel(l, loadingKeys["feed"] == true) { i -> playList(l, i) }
@@ -467,10 +555,15 @@ fun App() {
                         Tab.Feed -> {
                             Row(Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("Лента", fontWeight = FontWeight.Bold, fontSize = 24.sp, modifier = Modifier.weight(1f))
-                                IconButton(onClick = { load("feed", force = true) { Repo.feed() } }) { Icon(IcRefresh, "Обновить") }
+                                IconButton(onClick = {
+                                    load("feed", force = true) { Repo.feed() }
+                                    sc?.let { a -> load("sc:stream", force = true) { ScApi.stream(a) } }
+                                }) { Icon(IcRefresh, "Обновить") }
                             }
-                            Text("SoundCloud и YT Music вместе", color = ScGrey, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
-                            val l = vis(sections["feed"] ?: emptyList())
+                            Text(if (sc != null) "Подписки SoundCloud + новое из SoundCloud и YT Music" else "SoundCloud и YT Music вместе",
+                                color = ScGrey, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
+                            val feed = sections["feed"]; val stream = sections["sc:stream"]
+                            val l = remember(feed, stream, bad.size) { vis(merge(interleave(stream ?: emptyList(), feed ?: emptyList()))) }
                             TrackList(l, loadingKeys["feed"] == true, "Лента пуста — проверь сеть", current, likedUrls,
                                 onPlay = { i -> playList(l, i) }, onLike = { like(it) }, onDownload = { onDownloadClick(it) })
                         }
@@ -492,7 +585,7 @@ fun App() {
                                 keyboardActions = KeyboardActions(onSearch = { doSearch() })
                             )
                             val l = vis(results)
-                            TrackList(l, searching, "Найди любой трек", current, likedUrls,
+                            TrackList(l, searching, if (searched) "Ничего не нашлось — проверь сеть или запрос" else "Найди любой трек", current, likedUrls,
                                 onPlay = { i -> playList(l, i) }, onLike = { like(it) }, onDownload = { onDownloadClick(it) })
                         }
 
@@ -504,7 +597,7 @@ fun App() {
                                         colors = FilterChipDefaults.filterChipColors(selectedContainerColor = ScOrange, selectedLabelColor = Color.White))
                                 }
                             }
-                            val l = vis(if (libTab == 0) likes else history)
+                            val l = vis(if (libTab == 0) allLikes else history)
                             TrackList(l, false, if (libTab == 0) "Пока нет лайков" else "Ты ещё ничего не слушал", current, likedUrls,
                                 onPlay = { i -> playList(l, i) }, onLike = { like(it) }, onDownload = { onDownloadClick(it) })
                         }
@@ -512,8 +605,8 @@ fun App() {
                 }
             }
 
-            // полноэкранный плеер выезжает снизу
-            if (sheet.value > 0.001f) {
+            // полноэкранный плеер выезжает снизу (смещение читается в layout-фазе, без перекомпоновки)
+            if (sheetVisible) {
                 BackHandler { scope.launch { sheet.animateTo(0f) } }
                 Box(
                     modifier = Modifier.fillMaxSize()
@@ -526,7 +619,8 @@ fun App() {
                 ) {
                     current?.let {
                         FullPlayer(
-                            t = it, playing = playing, loading = loadingTrack, pos = pos, dur = dur,
+                            t = it, playing = playing, loading = loadingTrack,
+                            posOf = { pos.longValue }, durOf = { dur.longValue },
                             liked = it.url in likedUrls,
                             onClose = { scope.launch { sheet.animateTo(0f) } },
                             onToggle = { toggle() }, onPrev = { prev() }, onNext = { next() },
@@ -579,7 +673,15 @@ fun App() {
             confirmButton = { TextButton(onClick = { showSettings = false }) { Text("Готово") } },
             title = { Text("Настройки") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Аккаунты", fontWeight = FontWeight.Bold)
+                    AccountRow("YouTube Music", yt?.name, yt?.avatar, YtRed, "Войти через Google",
+                        onLogin = { openLogin(LoginActivity.YT) },
+                        onLogout = { Accounts.logoutYt(); yt = null; accVer++ })
+                    AccountRow("SoundCloud", sc?.name, sc?.avatar, ScOrange, "Войти через SoundCloud",
+                        onLogin = { openLogin(LoginActivity.SC) },
+                        onLogout = { Accounts.logoutSc(); sc = null; accVer++ })
+                    HorizontalDivider()
                     Text("Тема")
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         themeNames.forEachIndexed { i, n ->
@@ -619,5 +721,20 @@ fun ColumnScope.TrackList(
             TrackRow(t, current?.url == t.url, t.url in likedUrls,
                 onPlay = { onPlay(i) }, onLike = { onLike(t) }, onDownload = { onDownload(t) })
         }
+    }
+}
+
+@Composable
+fun AccountRow(service: String, name: String?, avatar: String?, color: Color, loginText: String,
+               onLogin: () -> Unit, onLogout: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Avatar(avatar, name ?: service, 36, color)
+        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+            Text(service, fontSize = 12.sp, color = ScGrey)
+            Text(name ?: "Не выполнен вход", fontWeight = FontWeight.Medium, maxLines = 1)
+        }
+        if (name == null) Button(onClick = onLogin, colors = ButtonDefaults.buttonColors(containerColor = color)) {
+            Text(loginText, fontSize = 12.sp, color = Color.White)
+        } else TextButton(onClick = onLogout) { Text("Выйти") }
     }
 }
